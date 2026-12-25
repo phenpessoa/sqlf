@@ -6,21 +6,17 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/phenpessoa/sqlf/internal/pgparse"
+
 	pg "github.com/pganalyze/pg_query_go/v6"
 )
 
 // Token is a scanner token of the statement source, with line numbers.
 type Token struct {
-	Start, End  int
-	Kind        pg.Token
-	KeywordKind pg.KeywordKind
-	Line        int // line of Start (0-based)
-	EndLine     int // line of End
-}
+	pgparse.Token
 
-// IsComment reports whether the token is a -- or /* */ comment.
-func (t Token) IsComment() bool {
-	return t.Kind == pg.Token_SQL_COMMENT || t.Kind == pg.Token_C_COMMENT
+	Line    int // line of Start (0-based)
+	EndLine int // line of End
 }
 
 // Stmt is one statement to print.

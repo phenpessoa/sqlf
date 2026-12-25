@@ -7,8 +7,8 @@ import (
 	"strings"
 
 	pg "github.com/pganalyze/pg_query_go/v6"
-	pgquery "github.com/wasilibs/go-pgquery"
-	"google.golang.org/protobuf/proto"
+
+	"github.com/phenpessoa/sqlf/internal/pgparse"
 )
 
 func stmtText(src string, raw *pg.RawStmt) string {
@@ -72,29 +72,18 @@ func checkBody(inText, outText string, a, b *pg.Node) error {
 		return fmt.Errorf("formatting would change the comments in the function body")
 	}
 	if lang == "sql" {
-		ta, errA := pgquery.Parse(bodyA)
-		tb, errB := pgquery.Parse(bodyB)
+		same, errA, errB := sameSQL(bodyA, bodyB)
 		if errA != nil || errB != nil {
-			if bodyA != bodyB {
-				return fmt.Errorf("formatting would change the function body")
-			}
-			return nil
+			same = bodyA == bodyB
 		}
-		if len(ta.Stmts) != len(tb.Stmts) {
+		if !same {
 			return fmt.Errorf("formatting would change the function body")
-		}
-		for i := range ta.Stmts {
-			normalize(ta.Stmts[i].Stmt)
-			normalize(tb.Stmts[i].Stmt)
-			if !proto.Equal(ta.Stmts[i].Stmt, tb.Stmts[i].Stmt) {
-				return fmt.Errorf("formatting would change the function body")
-			}
 		}
 		return nil
 	}
 
-	ja, errA := pgquery.ParsePlPgSqlToJSON(inText)
-	jb, errB := pgquery.ParsePlPgSqlToJSON(outText)
+	ja, errA := pgparse.PLpgSQLToJSON(inText)
+	jb, errB := pgparse.PLpgSQLToJSON(outText)
 	if errA != nil {
 		// The body does not compile as plpgsql; it must be kept verbatim.
 		if bodyA != bodyB {
@@ -105,79 +94,125 @@ func checkBody(inText, outText string, a, b *pg.Node) error {
 	if errB != nil {
 		return fmt.Errorf("formatted function body does not parse: %w", errB)
 	}
-	na, err := normalizeJSON(ja)
-	if err != nil {
+	var va, vb any
+	if err := json.Unmarshal([]byte(ja), &va); err != nil {
 		return err
 	}
-	nb, err := normalizeJSON(jb)
-	if err != nil {
+	if err := json.Unmarshal([]byte(jb), &vb); err != nil {
 		return err
 	}
-	if na != nb {
+	if !sameValue(va, vb) {
 		return fmt.Errorf("formatting would change the function body")
 	}
 	return nil
 }
 
-func normalizeJSON(s string) (string, error) {
-	var v any
-	if err := json.Unmarshal([]byte(s), &v); err != nil {
-		return "", err
+// sameSQL reports whether two SQL texts parse to the same trees in
+// canonical form, and the parse error of each text.
+func sameSQL(a, b string) (same bool, errA, errB error) {
+	ta, errA := pgparse.ParseTree(a)
+	tb, errB := pgparse.ParseTree(b)
+	if errA != nil || errB != nil {
+		return false, errA, errB
 	}
-	v = normalizeValue(v)
-	out, err := json.Marshal(v)
-	return string(out), err
+	if ta.Len() != tb.Len() {
+		return false, nil, nil
+	}
+	same = true
+	for i := range ta.Len() {
+		if ta.SameStmt(tb, i) {
+			continue
+		}
+		sa, errA := ta.Stmt(i)
+		sb, errB := tb.Stmt(i)
+		if errA != nil || errB != nil {
+			return false, errA, errB
+		}
+		// Keep going after a difference: a later statement that cannot be
+		// decoded is an error, whatever comes before it.
+		same = sameNode(sa.Stmt, sb.Stmt) && same
+	}
+	return same, nil, nil
 }
 
-func normalizeValue(v any) any {
-	switch t := v.(type) {
+// ignoredKey reports whether a key of the plpgsql tree says nothing about
+// what the function does. Line numbers move with the layout. Record fields
+// (NEW."end") and the slot numbers that point at datums depend on how
+// references were spelled, not on what they mean; names, types and SQL text
+// are still compared.
+func ignoredKey(k string) bool {
+	switch k {
+	case "lineno", "varno", "dno", "recparentno", "new_varno", "old_varno", "curvar", "cursor_explicit_argrow":
+		return true
+	}
+	return false
+}
+
+func meaningfulKeys(m map[string]any) int {
+	n := 0
+	for k := range m {
+		if !ignoredKey(k) {
+			n++
+		}
+	}
+	return n
+}
+
+// sameValue compares two decoded plpgsql trees.
+func sameValue(a, b any) bool {
+	switch a := a.(type) {
 	case map[string]any:
-		// Line numbers move with the layout. Record fields (NEW."end") and
-		// the slot numbers that point at datums depend on how references
-		// were spelled, not on what they mean; names, types and SQL text
-		// are still compared.
-		for _, k := range []string{"lineno", "varno", "dno", "recparentno", "new_varno", "old_varno", "curvar", "cursor_explicit_argrow"} {
-			delete(t, k)
+		b, ok := b.(map[string]any)
+		if !ok || meaningfulKeys(a) != meaningfulKeys(b) {
+			return false
 		}
-		if q, ok := t["query"].(string); ok {
-			mode, _ := t["parseMode"].(float64)
-			t["query"] = normalizeQuery(q, int(mode))
-		}
-		if tn, ok := t["typname"].(string); ok {
-			t["typname"] = normalizeTypeText(tn)
-		}
-		for k, x := range t {
-			t[k] = normalizeValue(x)
-		}
-		return t
-	case []any:
-		out := t[:0]
-		for _, x := range t {
-			if m, ok := x.(map[string]any); ok && m["PLpgSQL_recfield"] != nil {
+		for k, x := range a {
+			if ignoredKey(k) {
 				continue
 			}
-			out = append(out, normalizeValue(x))
+			y, ok := b[k]
+			if !ok {
+				return false
+			}
+			sa, okA := x.(string)
+			sb, okB := y.(string)
+			if okA && okB && sa == sb {
+				continue
+			}
+			switch {
+			case k == "query" && okA && okB:
+				// The parse modes are equal, or comparing them fails.
+				mode, _ := a["parseMode"].(float64)
+				if !sameQuery(sa, sb, int(mode)) {
+					return false
+				}
+			case k == "typname" && okA && okB:
+				if !sameTypeText(sa, sb) {
+					return false
+				}
+			default:
+				if !sameValue(x, y) {
+					return false
+				}
+			}
 		}
-		return out
+		return true
+	case []any:
+		b, ok := b.([]any)
+		if !ok {
+			return false
+		}
+		a, b = withoutRecordFields(a), withoutRecordFields(b)
+		return slices.EqualFunc(a, b, sameValue)
 	}
-	return v
+	return a == b
 }
 
-// treeKey parses sql and returns a canonical encoding of its normalized tree.
-func treeKey(sql string) (string, bool) {
-	tree, err := pgquery.Parse(sql)
-	if err != nil {
-		return "", false
-	}
-	for _, st := range tree.Stmts {
-		normalize(st.Stmt)
-		st.StmtLocation, st.StmtLen = 0, 0
-	}
-	b, err := proto.MarshalOptions{Deterministic: true}.Marshal(tree)
-	if err != nil {
-		return "", false
-	}
-	return fmt.Sprintf("%x", b), true
+func withoutRecordFields(list []any) []any {
+	return slices.DeleteFunc(list, func(x any) bool {
+		m, ok := x.(map[string]any)
+		return ok && m["PLpgSQL_recfield"] != nil
+	})
 }
 
 // Parse modes of PLpgSQL_expr, from PostgreSQL's parser.h.
@@ -186,51 +221,74 @@ const (
 	rawParsePlpgsqlExpr = 2
 )
 
-func normalizeQuery(q string, mode int) string {
+// sameQuery compares two different SQL texts of a plpgsql tree. Texts that
+// do not parse are only equal when they are the same text.
+func sameQuery(a, b string, mode int) bool {
 	switch mode {
 	case rawParseDefault:
-		if k, ok := treeKey(q); ok {
-			return k
-		}
+		same, _, _ := sameSQL(a, b)
+		return same
 	case rawParsePlpgsqlExpr:
-		if k, ok := treeKey("SELECT " + q); ok {
-			return k
-		}
-	default: // assignments: target := expr, or target = expr
-		res, err := pgquery.Scan(q)
-		if err != nil {
-			return q
-		}
-		depth := 0
-		for _, t := range res.Tokens {
-			switch t.Token {
-			case pg.Token_ASCII_40, pg.Token_ASCII_91:
-				depth++
-			case pg.Token_ASCII_41, pg.Token_ASCII_93:
-				depth--
-			case pg.Token_COLON_EQUALS, pg.Token_ASCII_61:
-				if depth != 0 {
-					continue
-				}
-				target, ok1 := treeKey("SELECT " + q[:t.Start])
-				value, ok2 := treeKey("SELECT " + q[t.End:])
-				if ok1 && ok2 {
-					return target + ":=" + value
-				}
-				return q
+		return sameExpr(a, b)
+	}
+	// Assignments: target := expr, or target = expr.
+	targetA, valueA, okA := splitAssignment(a)
+	targetB, valueB, okB := splitAssignment(b)
+	return okA && okB && sameExpr(targetA, targetB) && sameExpr(valueA, valueB)
+}
+
+func sameExpr(a, b string) bool {
+	if strings.TrimSpace(a) == strings.TrimSpace(b) {
+		return true
+	}
+	same, _, _ := sameSQL("SELECT "+a, "SELECT "+b)
+	return same
+}
+
+func splitAssignment(q string) (target, value string, ok bool) {
+	toks, err := pgparse.Scan(q)
+	if err != nil {
+		return "", "", false
+	}
+	depth := 0
+	for _, t := range toks {
+		switch t.Kind {
+		case pg.Token_ASCII_40, pg.Token_ASCII_91:
+			depth++
+		case pg.Token_ASCII_41, pg.Token_ASCII_93:
+			depth--
+		case pg.Token_COLON_EQUALS, pg.Token_ASCII_61:
+			if depth == 0 {
+				return q[:t.Start], q[t.End:], true
 			}
 		}
 	}
-	return q
+	return "", "", false
 }
 
-func normalizeTypeText(t string) string {
-	if strings.HasPrefix(t, "pg_catalog.") {
-		return t
+// sameTypeText compares two different type names of a plpgsql tree.
+func sameTypeText(a, b string) bool {
+	const catalog = "pg_catalog."
+	qualA, qualB := strings.HasPrefix(a, catalog), strings.HasPrefix(b, catalog)
+	same, errA, errB := sameSQL("SELECT NULL::"+a, "SELECT NULL::"+b)
+	if same {
+		return true
 	}
-	if k, ok := treeKey("SELECT NULL::" + t); ok {
-		return k
+	if !qualA && !qualB && (errA == nil || errB == nil) {
+		return false
 	}
+	if !qualA {
+		a = foldTypeText(a)
+	}
+	if !qualB {
+		b = foldTypeText(b)
+	}
+	return a == b
+}
+
+// foldTypeText normalizes a type name that is not an SQL type, such as
+// t.a%TYPE.
+func foldTypeText(t string) string {
 	t = strings.TrimSpace(t)
 	if !strings.Contains(t, `"`) {
 		t = strings.ToLower(t)

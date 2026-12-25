@@ -4,28 +4,16 @@ package builtins
 
 //go:generate sh gen.sh
 
-// serialTypes are the pseudo-types that CREATE TABLE expands into a
-// sequence. They are not rows of pg_type.
-var serialTypes = map[string]struct{}{
-	"bigserial":   {},
-	"serial":      {},
-	"serial2":     {},
-	"serial4":     {},
-	"serial8":     {},
-	"smallserial": {},
-}
-
 // IsFunction reports whether name is a pg_catalog function.
-func IsFunction(name string) bool {
-	_, ok := functions[name]
-	return ok
-}
+func IsFunction(name string) bool { return isFunction(name) }
 
 // IsType reports whether name is a pg_catalog type or a serial pseudo-type.
 func IsType(name string) bool {
-	if _, ok := types[name]; ok {
+	switch name {
+	case "bigserial", "serial", "serial2", "serial4", "serial8", "smallserial":
+		// CREATE TABLE expands these into a sequence. They are not rows of
+		// pg_type.
 		return true
 	}
-	_, ok := serialTypes[name]
-	return ok
+	return isType(name)
 }

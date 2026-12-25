@@ -4,8 +4,9 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/phenpessoa/sqlf/internal/pgparse"
+
 	pg "github.com/pganalyze/pg_query_go/v6"
-	pgquery "github.com/wasilibs/go-pgquery"
 )
 
 func (p *printer) createFunction(s *pg.CreateFunctionStmt) ([]string, error) {
@@ -49,6 +50,7 @@ func (p *printer) createFunction(s *pg.CreateFunctionStmt) ([]string, error) {
 	}
 
 	var body, language string
+	hasBody := false
 	var opts []string
 	for _, n := range s.Options {
 		d := n.GetDefElem()
@@ -62,6 +64,7 @@ func (p *printer) createFunction(s *pg.CreateFunctionStmt) ([]string, error) {
 				return nil, unsupported("function body")
 			}
 			body = list.Items[0].GetString_().Sval
+			hasBody = true
 		case "language":
 			str := d.Arg.GetString_()
 			if str == nil {
@@ -78,6 +81,10 @@ func (p *printer) createFunction(s *pg.CreateFunctionStmt) ([]string, error) {
 	}
 	if language == "" {
 		return nil, unsupported("function without LANGUAGE")
+	}
+	if !hasBody {
+		// PostgreSQL rejects it later. The plpgsql parser would abort.
+		return nil, unsupported("function without AS")
 	}
 
 	tail := ""
@@ -97,7 +104,7 @@ func (p *printer) createFunction(s *pg.CreateFunctionStmt) ([]string, error) {
 	case "plpgsql":
 		// A body that plpgsql rejects stays verbatim: the safety check can
 		// only compare bodies that compile.
-		if _, err := pgquery.ParsePlPgSqlToJSON(p.sourceText()); err == nil {
+		if _, err := pgparse.PLpgSQLToJSON(p.sourceText()); err == nil {
 			if formatted, err := p.plpgsqlBody(body); err == nil {
 				body = formatted
 			}
