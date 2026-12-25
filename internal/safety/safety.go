@@ -8,63 +8,94 @@ import (
 	"strings"
 
 	pg "github.com/pganalyze/pg_query_go/v6"
-	pgquery "github.com/wasilibs/go-pgquery"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 
 	"github.com/phenpessoa/sqlf/internal/builtins"
+	"github.com/phenpessoa/sqlf/internal/par"
+	"github.com/phenpessoa/sqlf/internal/pgparse"
 	"github.com/phenpessoa/sqlf/internal/printer"
 )
+
+// Input is the text before formatting, with the parser results the caller
+// already has. Both are read-only to every other package: the tree is still
+// encoded, so nothing the printer does can reach it.
+type Input struct {
+	Src    string
+	Tree   pgparse.Tree
+	Tokens []pgparse.Token
+}
 
 // Check returns an error when output does not parse to the same tree as
 // input (ignoring positions and the canonical forms the printer chooses),
 // or when the comments differ.
-func Check(input, output string) error {
-	in, err := pgquery.Parse(input)
-	if err != nil {
-		return fmt.Errorf("input does not parse: %w", err)
+func Check(in Input, output string) error {
+	if in.Src == output {
+		return nil
 	}
-	out, err := pgquery.Parse(output)
+	out, outToks, err := pgparse.ReparseAndScan(output)
 	if err != nil {
 		return fmt.Errorf("formatted output does not parse: %w", err)
 	}
-	if len(in.Stmts) != len(out.Stmts) {
-		return fmt.Errorf("formatted output has %d statements, input has %d", len(out.Stmts), len(in.Stmts))
+	if in.Tree.Len() != out.Len() {
+		return fmt.Errorf("formatted output has %d statements, input has %d", out.Len(), in.Tree.Len())
 	}
-	for i := range in.Stmts {
-		a, b := in.Stmts[i].Stmt, out.Stmts[i].Stmt
-		if err := checkBody(stmtText(input, in.Stmts[i]), stmtText(output, out.Stmts[i]), a, b); err != nil {
-			return fmt.Errorf("statement %d: %w", i+1, err)
-		}
-		normalize(a)
-		normalize(b)
-		if !proto.Equal(a, b) {
-			return fmt.Errorf("formatting would change statement %d", i+1)
+	errs := make([]error, out.Len())
+	par.Each(len(errs), func(i int) { errs[i] = checkStmt(in, out, output, i) })
+	for _, err := range errs {
+		if err != nil {
+			return err
 		}
 	}
-
-	ca, err := comments(input)
-	if err != nil {
-		return err
-	}
-	cb, err := comments(output)
-	if err != nil {
-		return err
-	}
-	if !slices.Equal(ca, cb) {
+	if !slices.Equal(commentTexts(in.Src, in.Tokens), commentTexts(output, outToks)) {
 		return fmt.Errorf("formatting would change the comments")
 	}
 	return nil
 }
 
+func checkStmt(in Input, out pgparse.Tree, output string, i int) error {
+	// Most statements differ only in positions. The rest are decoded and
+	// compared in canonical form.
+	if in.Tree.SameStmt(out, i) {
+		return nil
+	}
+	a, err := in.Tree.Stmt(i)
+	if err != nil {
+		return fmt.Errorf("input does not parse: %w", err)
+	}
+	b, err := out.Stmt(i)
+	if err != nil {
+		return fmt.Errorf("formatted output does not parse: %w", err)
+	}
+	if err := checkBody(stmtText(in.Src, a), stmtText(output, b), a.Stmt, b.Stmt); err != nil {
+		return fmt.Errorf("statement %d: %w", i+1, err)
+	}
+	if !sameNode(a.Stmt, b.Stmt) {
+		return fmt.Errorf("formatting would change statement %d", i+1)
+	}
+	return nil
+}
+
+// sameNode compares two trees in canonical form. It modifies both.
+func sameNode(a, b *pg.Node) bool {
+	normalize(a)
+	normalize(b)
+	return proto.Equal(a, b)
+}
+
 func comments(src string) ([]string, error) {
-	res, err := pgquery.Scan(src)
+	toks, err := pgparse.Scan(src)
 	if err != nil {
 		return nil, err
 	}
+	return commentTexts(src, toks), nil
+}
+
+// commentTexts returns the comments of src without trailing spaces.
+func commentTexts(src string, toks []pgparse.Token) []string {
 	var out []string
-	for _, t := range res.Tokens {
-		if t.Token != pg.Token_SQL_COMMENT && t.Token != pg.Token_C_COMMENT {
+	for _, t := range toks {
+		if !t.IsComment() {
 			continue
 		}
 		lines := strings.Split(src[t.Start:t.End], "\n")
@@ -73,7 +104,7 @@ func comments(src string) ([]string, error) {
 		}
 		out = append(out, strings.Join(lines, "\n"))
 	}
-	return out, nil
+	return out
 }
 
 // normalize rewrites a tree in place so that the printer's canonical
@@ -95,7 +126,7 @@ func walk(m protoreflect.Message) {
 	var positions []protoreflect.FieldDescriptor
 	m.Range(func(fd protoreflect.FieldDescriptor, val protoreflect.Value) bool {
 		switch {
-		case isPosition(fd):
+		case pgparse.IsPosition(fd):
 			positions = append(positions, fd)
 		case fd.IsList() && fd.Message() != nil:
 			list := val.List()
@@ -110,14 +141,6 @@ func walk(m protoreflect.Message) {
 	for _, fd := range positions {
 		m.Clear(fd)
 	}
-}
-
-func isPosition(fd protoreflect.FieldDescriptor) bool {
-	switch fd.Name() {
-	case "location", "stmt_location", "stmt_len":
-		return fd.Kind() == protoreflect.Int32Kind
-	}
-	return false
 }
 
 // normalizeTypeName drops the pg_catalog schema of built-in types. The

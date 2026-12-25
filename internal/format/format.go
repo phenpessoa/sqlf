@@ -2,18 +2,20 @@
 package format
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/phenpessoa/sqlf/internal/light"
+	"github.com/phenpessoa/sqlf/internal/par"
+	"github.com/phenpessoa/sqlf/internal/pgparse"
 	"github.com/phenpessoa/sqlf/internal/printer"
 	"github.com/phenpessoa/sqlf/internal/safety"
 
 	pg "github.com/pganalyze/pg_query_go/v6"
-	pgquery "github.com/wasilibs/go-pgquery"
-	"github.com/wasilibs/go-pgquery/parser"
 )
 
 // Error is a formatting failure. Line and Col are 1-based; they are 0 when
@@ -37,36 +39,78 @@ func init() {
 // Format returns src in the sqlf style.
 func Format(src string) (string, error) {
 	src = strings.TrimPrefix(src, "\xef\xbb\xbf")
+	if i := strings.IndexByte(src, 0); i >= 0 {
+		// The parser takes a C string and would not see the rest.
+		line, col := position(src, i)
+		return "", &Error{Line: line, Col: col, Msg: "file contains a NUL byte"}
+	}
 
-	tree, err := pgquery.Parse(src)
+	tree, toks, err := pgparse.ParseAndScan(src)
 	if err != nil {
-		var pe *parser.Error
+		var pe *pgparse.Error
 		if errors.As(err, &pe) && pe.Cursorpos > 0 {
-			line, col := position(src, pe.Cursorpos-1)
+			line, col := position(src, pgparse.ByteOffset(src, pe.Cursorpos))
 			return "", &Error{Line: line, Col: col, Msg: pe.Message}
 		}
 		return "", &Error{Msg: err.Error()}
 	}
-	toks, err := printer.Tokenize(src)
+	stmts, err := tree.Stmts()
 	if err != nil {
+		var de *pgparse.DecodeError
+		if errors.As(err, &de) {
+			for _, t := range toks {
+				if t.Start < de.Start || t.IsComment() {
+					continue
+				}
+				off := t.Start
+				if de.InvalidUTF8 {
+					n := invalidUTF8(src[t.Start:t.End])
+					if n < 0 {
+						continue
+					}
+					off += n
+				}
+				line, col := position(src, off)
+				return "", &Error{Line: line, Col: col, Msg: err.Error()}
+			}
+		}
 		return "", &Error{Msg: err.Error()}
 	}
-	items, err := buildItems(src, tree.Stmts, toks)
+	items, err := buildItems(src, stmts, printer.AddLines(src, toks))
 	if err != nil {
 		return "", err
 	}
+	par.Each(len(items), func(i int) {
+		if it := &items[i]; it.kind == itemStmt {
+			it.lines = printStmt(it.stmt)
+		}
+	})
 	out := render(src, items)
-	if err := safety.Check(src, out); err != nil {
+	if err := safety.Check(safety.Input{Src: src, Tree: tree, Tokens: toks}, out); err != nil {
 		return "", &Error{Msg: "internal error: " + err.Error() + "; file left unchanged"}
 	}
 	return out, nil
 }
 
-// position converts a byte offset to a 1-based line and column.
+// invalidUTF8 returns the offset of the first byte of s that is not part of
+// valid UTF-8, or -1.
+func invalidUTF8(s string) int {
+	for i, r := range s {
+		if r == utf8.RuneError {
+			if _, size := utf8.DecodeRuneInString(s[i:]); size == 1 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+// position converts a byte offset to a 1-based line and column. Columns count
+// characters.
 func position(src string, off int) (int, int) {
 	off = min(off, len(src))
 	line := strings.Count(src[:off], "\n") + 1
-	col := off - (strings.LastIndexByte(src[:off], '\n') + 1) + 1
+	col := utf8.RuneCountInString(src[strings.LastIndexByte(src[:off], '\n')+1:off]) + 1
 	return line, col
 }
 
@@ -82,7 +126,8 @@ type item struct {
 	kind       itemKind
 	start, end int // source span; for statements, end includes the semicolon
 	stmt       printer.Stmt
-	text       string // comment text
+	text       string   // comment text
+	lines      []string // printed statement
 }
 
 func buildItems(src string, raws []*pg.RawStmt, toks []printer.Token) ([]item, error) {
@@ -95,8 +140,11 @@ func buildItems(src string, raws []*pg.RawStmt, toks []printer.Token) ([]item, e
 			hi = lo + int(raw.StmtLen)
 		}
 		first, last := -1, -1
-		for i, t := range toks {
-			if t.IsComment() || t.Start < lo || t.End > hi {
+		from, _ := slices.BinarySearchFunc(toks, lo, func(t printer.Token, lo int) int {
+			return cmp.Compare(t.Start, lo)
+		})
+		for i := from; i < len(toks) && toks[i].End <= hi; i++ {
+			if toks[i].IsComment() {
 				continue
 			}
 			if first < 0 {
@@ -143,7 +191,7 @@ func buildItems(src string, raws []*pg.RawStmt, toks []printer.Token) ([]item, e
 			item{kind: itemComment, start: t.Start, end: t.End, text: commentText(src[t.Start:t.End])},
 		)
 	}
-	sort.SliceStable(items, func(a, b int) bool { return items[a].start < items[b].start })
+	slices.SortStableFunc(items, func(a, b item) int { return cmp.Compare(a.start, b.start) })
 	return items, nil
 }
 
@@ -187,7 +235,7 @@ func render(src string, items []item) string {
 	for i := 0; i < len(items); i++ {
 		it := items[i]
 		if it.kind == itemStmt {
-			u := &unit{isStmt: true, leading: pending, body: printStmt(it.stmt)}
+			u := &unit{isStmt: true, leading: pending, body: it.lines}
 			pending = nil
 			units = append(units, u)
 			lastStmt = u
@@ -231,25 +279,39 @@ func render(src string, items []item) string {
 	flushStandalone()
 
 	var b strings.Builder
+	b.Grow(len(src) + len(src)/2)
 	for i, u := range units {
 		if i > 0 {
 			b.WriteString("\n\n")
 		}
-		var lines []string
-		lines = append(lines, u.leading...)
-		body := append([]string(nil), u.body...)
-		if u.inline != "" {
-			body[len(body)-1] += " " + u.inline
+		writeLines(&b, u.leading)
+		if len(u.leading) > 0 {
+			b.WriteByte('\n')
 		}
-		lines = append(lines, body...)
-		lines = append(lines, u.trailer...)
-		b.WriteString(strings.Join(lines, "\n"))
+		writeLines(&b, u.body)
+		if u.inline != "" {
+			b.WriteByte(' ')
+			b.WriteString(u.inline)
+		}
+		if len(u.trailer) > 0 {
+			b.WriteByte('\n')
+		}
+		writeLines(&b, u.trailer)
 	}
 	if b.Len() == 0 {
 		return ""
 	}
-	b.WriteString("\n")
+	b.WriteByte('\n')
 	return b.String()
+}
+
+func writeLines(b *strings.Builder, lines []string) {
+	for i, l := range lines {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(l)
+	}
 }
 
 func printStmt(s printer.Stmt) []string {

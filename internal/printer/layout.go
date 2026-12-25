@@ -1,6 +1,7 @@
 package printer
 
 import (
+	"slices"
 	"strings"
 
 	pg "github.com/pganalyze/pg_query_go/v6"
@@ -17,35 +18,89 @@ func spaces(n int) string {
 // forcesBreak reports whether n holds a construct that always spans several
 // lines (a subquery or a CASE expression).
 func forcesBreak(n *pg.Node) bool {
-	if n == nil {
+	// The common expressions are walked by hand; reflection covers the rest.
+	switch v := n.GetNode().(type) {
+	case nil, *pg.Node_ColumnRef, *pg.Node_AConst, *pg.Node_ParamRef, *pg.Node_String_:
 		return false
+	case *pg.Node_SubLink, *pg.Node_CaseExpr:
+		return true
+	case *pg.Node_AExpr:
+		return forcesBreak(v.AExpr.Lexpr) || forcesBreak(v.AExpr.Rexpr)
+	case *pg.Node_BoolExpr:
+		return slices.ContainsFunc(v.BoolExpr.Args, forcesBreak)
+	case *pg.Node_List:
+		return slices.ContainsFunc(v.List.Items, forcesBreak)
+	case *pg.Node_NullTest:
+		return forcesBreak(v.NullTest.Arg)
+	case *pg.Node_CoalesceExpr:
+		return slices.ContainsFunc(v.CoalesceExpr.Args, forcesBreak)
+	case *pg.Node_FuncCall:
+		if f := v.FuncCall; f.Over == nil {
+			return slices.ContainsFunc(f.Args, forcesBreak) || slices.ContainsFunc(f.AggOrder, forcesBreak) ||
+				forcesBreak(f.AggFilter)
+		}
+	case *pg.Node_TypeCast:
+		if len(v.TypeCast.TypeName.GetTypmods()) == 0 {
+			return forcesBreak(v.TypeCast.Arg)
+		}
+	}
+	return holdsBreak(n.ProtoReflect())
+}
+
+func holdsBreak(m protoreflect.Message) bool {
+	switch m.Interface().(type) {
+	case *pg.SubLink, *pg.CaseExpr:
+		return true
 	}
 	found := false
-	var visit func(m protoreflect.Message)
-	visit = func(m protoreflect.Message) {
-		if found {
-			return
-		}
-		switch m.Interface().(type) {
-		case *pg.SubLink, *pg.CaseExpr:
-			found = true
-			return
-		}
-		m.Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
-			switch {
-			case fd.IsList() && fd.Message() != nil:
-				l := v.List()
-				for i := 0; i < l.Len(); i++ {
-					visit(l.Get(i).Message())
-				}
-			case fd.Message() != nil && !fd.IsMap():
-				visit(v.Message())
+	m.Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
+		switch {
+		case fd.IsList() && fd.Message() != nil:
+			l := v.List()
+			for i := 0; i < l.Len() && !found; i++ {
+				found = holdsBreak(l.Get(i).Message())
 			}
-			return !found
-		})
-	}
-	visit(n.ProtoReflect())
+		case fd.Message() != nil && !fd.IsMap():
+			found = holdsBreak(v.Message())
+		}
+		return !found
+	})
 	return found
+}
+
+// staysInline reports whether layout prints n on one line, the same as expr,
+// when that line fits the width. It mirrors the cases of layoutPrec.
+func staysInline(n *pg.Node) bool {
+	if !forcesBreak(n) {
+		return true
+	}
+	switch v := n.Node.(type) {
+	case *pg.Node_CaseExpr, *pg.Node_SubLink:
+		return false
+	case *pg.Node_BoolExpr:
+		return !slices.ContainsFunc(v.BoolExpr.Args, func(a *pg.Node) bool { return !staysInline(a) })
+	case *pg.Node_AExpr:
+		switch e := v.AExpr; e.Kind {
+		case pg.A_Expr_Kind_AEXPR_OP:
+			return e.Lexpr == nil || e.Rexpr == nil || staysInline(e.Lexpr) && staysInline(e.Rexpr)
+		case pg.A_Expr_Kind_AEXPR_IN:
+			return false
+		}
+	case *pg.Node_FuncCall:
+		return !breaksArgs(v.FuncCall)
+	case *pg.Node_TypeCast:
+		return staysInline(v.TypeCast.Arg)
+	case *pg.Node_NullTest:
+		return staysInline(v.NullTest.Arg)
+	}
+	return true // layoutPrec has no way to break it
+}
+
+// breaksArgs reports whether a function call can put its arguments on their
+// own lines.
+func breaksArgs(f *pg.FuncCall) bool {
+	return f.Funcformat != pg.CoercionForm_COERCE_SQL_SYNTAX && !f.AggStar && !f.AggDistinct &&
+		!f.FuncVariadic && len(f.AggOrder) == 0 && f.AggFilter == nil && f.Over == nil && len(f.Args) > 0
 }
 
 // joinLines appends more to lines, continuing the last line of lines with
@@ -143,8 +198,7 @@ func (p *printer) layoutPrec(n *pg.Node, col, indent int) ([]string, int, error)
 		}
 	case n.GetFuncCall() != nil:
 		f := n.GetFuncCall()
-		if f.Funcformat != pg.CoercionForm_COERCE_SQL_SYNTAX && !f.AggStar && !f.AggDistinct &&
-			!f.FuncVariadic && len(f.AggOrder) == 0 && f.AggFilter == nil && f.Over == nil && len(f.Args) > 0 {
+		if breaksArgs(f) {
 			name, err := funcName(f.Funcname)
 			if err != nil {
 				return nil, 0, err
@@ -220,17 +274,16 @@ func (p *printer) chain(operands []*pg.Node, ops []string, firstMin, restMin, co
 		return nil, err
 	}
 	for i := 1; i < len(operands); i++ {
-		at := lastCol(lines, col)
-		piece, err := p.layout(operands[i], at+len(ops[i])+2, cont, restMin)
-		if err != nil {
-			return nil, err
+		// Lay the operand out only once: doing it for the current line and
+		// again for a new one doubles the work at every nesting level.
+		if staysInline(operands[i]) {
+			flat, err := p.expr(operands[i], restMin)
+			if err == nil && lastCol(lines, col)+len(ops[i])+2+width(flat) <= maxWidth {
+				lines[len(lines)-1] += " " + ops[i] + " " + flat
+				continue
+			}
 		}
-		piece = joinLines([]string{ops[i] + " "}, piece)
-		if len(piece) == 1 && at+1+width(piece[0]) <= maxWidth {
-			lines[len(lines)-1] += " " + piece[0]
-			continue
-		}
-		piece, err = p.layout(operands[i], cont+len(ops[i])+1, cont, restMin)
+		piece, err := p.layout(operands[i], cont+len(ops[i])+1, cont, restMin)
 		if err != nil {
 			return nil, err
 		}

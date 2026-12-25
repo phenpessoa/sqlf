@@ -5,9 +5,9 @@ import (
 	"sync"
 
 	"github.com/phenpessoa/sqlf/internal/builtins"
+	"github.com/phenpessoa/sqlf/internal/pgparse"
 
 	pg "github.com/pganalyze/pg_query_go/v6"
-	pgquery "github.com/wasilibs/go-pgquery"
 )
 
 // quoteIdent always double-quotes an identifier. The parser has already
@@ -61,9 +61,9 @@ func keywordKind(word string) pg.KeywordKind {
 		return k.(pg.KeywordKind)
 	}
 	kind := pg.KeywordKind_NO_KEYWORD
-	res, err := pgquery.Scan(word)
-	if err == nil && len(res.Tokens) == 1 {
-		kind = res.Tokens[0].KeywordKind
+	toks, err := pgparse.Scan(word)
+	if err == nil && len(toks) == 1 {
+		kind = toks[0].KeywordKind
 	}
 	keywordKinds.Store(word, kind)
 	return kind

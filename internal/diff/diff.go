@@ -83,23 +83,50 @@ func splitLines(s string) []string {
 }
 
 // lineOps computes an edit script with a longest-common-subsequence table.
-// Migration files are small, so the quadratic table is fine.
+// The table is quadratic, so it takes only one bit for each pair of lines.
 func lineOps(a, b []string) []op {
-	n, m := len(a), len(b)
-	lcs := make([][]int, n+1)
-	for i := range lcs {
-		lcs[i] = make([]int, m+1)
+	ops := make([]op, 0, max(len(a), len(b)))
+	// The walk below always keeps equal lines at the start, so they need no
+	// table. The same is not true for the end.
+	for len(a) > 0 && len(b) > 0 && a[0] == b[0] {
+		ops = append(ops, op{' ', a[0]})
+		a, b = a[1:], b[1:]
 	}
+	n, m := len(a), len(b)
+	words := (m + 63) / 64
+	drop := make([]uint64, n*words) // whether to drop a[i] rather than add b[j]
+	// These hold the length of the longest common subsequence of a[i:] and
+	// b[j:], for one i each.
+	row, below := make([]int32, m+1), make([]int32, m+1)
+	// Lines are compared for every pair, so number them.
+	ids := make(map[string]int32, n+m)
+	number := func(lines []string) []int32 {
+		out := make([]int32, len(lines))
+		for i, l := range lines {
+			id, ok := ids[l]
+			if !ok {
+				id = int32(len(ids))
+				ids[l] = id
+			}
+			out[i] = id
+		}
+		return out
+	}
+	idA, idB := number(a), number(b)
 	for i := n - 1; i >= 0; i-- {
+		row, below = below, row
+		bits := drop[i*words : (i+1)*words]
 		for j := m - 1; j >= 0; j-- {
-			if a[i] == b[j] {
-				lcs[i][j] = lcs[i+1][j+1] + 1
-			} else {
-				lcs[i][j] = max(lcs[i+1][j], lcs[i][j+1])
+			if idA[i] == idB[j] {
+				row[j] = below[j+1] + 1
+				continue
+			}
+			row[j] = max(below[j], row[j+1])
+			if below[j] >= row[j+1] {
+				bits[j/64] |= 1 << (j % 64)
 			}
 		}
 	}
-	var ops []op
 	i, j := 0, 0
 	for i < n && j < m {
 		switch {
@@ -107,7 +134,7 @@ func lineOps(a, b []string) []op {
 			ops = append(ops, op{' ', a[i]})
 			i++
 			j++
-		case lcs[i+1][j] >= lcs[i][j+1]:
+		case drop[i*words+j/64]&(1<<(j%64)) != 0:
 			ops = append(ops, op{'-', a[i]})
 			i++
 		default:

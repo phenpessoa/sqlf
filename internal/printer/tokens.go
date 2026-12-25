@@ -1,37 +1,32 @@
 package printer
 
 import (
-	"sort"
+	"strings"
 
-	pgquery "github.com/wasilibs/go-pgquery"
+	"github.com/phenpessoa/sqlf/internal/pgparse"
 )
 
 // Tokenize scans src with the PostgreSQL scanner and adds line numbers.
 func Tokenize(src string) ([]Token, error) {
-	res, err := pgquery.Scan(src)
+	toks, err := pgparse.Scan(src)
 	if err != nil {
 		return nil, err
 	}
-	lineStarts := []int{0}
-	for i := 0; i < len(src); i++ {
-		if src[i] == '\n' {
-			lineStarts = append(lineStarts, i+1)
-		}
-	}
+	return AddLines(src, toks), nil
+}
+
+// AddLines adds line numbers to the tokens of src, which are in source
+// order.
+func AddLines(src string, toks []pgparse.Token) []Token {
+	out := make([]Token, len(toks))
+	line, at := 0, 0 // at is the offset that line belongs to
 	lineOf := func(off int) int {
-		return sort.Search(len(lineStarts), func(i int) bool { return lineStarts[i] > off }) - 1
+		line += strings.Count(src[at:off], "\n")
+		at = off
+		return line
 	}
-	out := make([]Token, len(res.Tokens))
-	for i, t := range res.Tokens {
-		start, end := int(t.Start), int(t.End)
-		out[i] = Token{
-			Start:       start,
-			End:         end,
-			Kind:        t.Token,
-			KeywordKind: t.KeywordKind,
-			Line:        lineOf(start),
-			EndLine:     lineOf(max(end-1, start)),
-		}
+	for i, t := range toks {
+		out[i] = Token{Token: t, Line: lineOf(t.Start), EndLine: lineOf(max(t.End-1, t.Start))}
 	}
-	return out, nil
+	return out
 }

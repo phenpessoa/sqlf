@@ -1,6 +1,23 @@
 package safety
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/phenpessoa/sqlf/internal/pgparse"
+)
+
+func checkTexts(t *testing.T, in, out string) error {
+	t.Helper()
+	tree, err := pgparse.ParseTree(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	toks, err := pgparse.Scan(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return Check(Input{Src: in, Tree: tree, Tokens: toks}, out)
+}
 
 func TestCheck(t *testing.T) {
 	tests := []struct {
@@ -29,7 +46,7 @@ func TestCheck(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := Check(tt.in, tt.out)
+			err := checkTexts(t, tt.in, tt.out)
 			if tt.ok && err != nil {
 				t.Fatalf("want ok, got %v", err)
 			}

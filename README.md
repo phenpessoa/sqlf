@@ -6,6 +6,10 @@ An opinionated formatter for PostgreSQL `.sql` files. No configs, one style only
 go install github.com/phenpessoa/sqlf@latest
 ```
 
+Install it with a C compiler present (cgo). Without one, the parser runs as WebAssembly: the output is the same, but every
+run takes about a second longer to start, files are parsed one at a time, and a statement nested hundreds of levels deep
+can crash the parser. sqlf then stops formatting and reports the files that it did not format.
+
 ## Examples
 
 ### Tables

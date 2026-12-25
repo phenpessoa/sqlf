@@ -4,8 +4,9 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/phenpessoa/sqlf/internal/pgparse"
+
 	pg "github.com/pganalyze/pg_query_go/v6"
-	pgquery "github.com/wasilibs/go-pgquery"
 )
 
 // plSpecialNames are the variables plpgsql creates on its own. The style
@@ -200,6 +201,45 @@ func (f *plFormatter) expr(from, to, col, indent int) ([]string, error) {
 		}
 	}
 	return f.light(from, to, indent), nil
+}
+
+// exprBefore is expr for an expression that plpgsql reads up to the keyword
+// end. If the printed text has that word outside parentheses, as in the
+// CASE of IF (a OR CASE WHEN b THEN c END) THEN, it needs them.
+func (f *plFormatter) exprBefore(end pg.Token, from, to, col, indent int) ([]string, error) {
+	lines, err := f.expr(from, to, col, indent)
+	if err != nil || !hasBareToken(strings.Join(lines, "\n"), end) {
+		return lines, err
+	}
+	if lines, err = f.expr(from, to, col+1, indent); err != nil {
+		return nil, err
+	}
+	lines[0] = "(" + lines[0]
+	lines[len(lines)-1] += ")"
+	return lines, nil
+}
+
+// hasBareToken reports whether text contains a token of the kind outside
+// parentheses and brackets.
+func hasBareToken(text string, kind pg.Token) bool {
+	toks, err := Tokenize(text)
+	if err != nil {
+		return false
+	}
+	depth := 0
+	for _, t := range toks {
+		switch t.Kind {
+		case pg.Token_ASCII_40, pg.Token_ASCII_91: // ( [
+			depth++
+		case pg.Token_ASCII_41, pg.Token_ASCII_93: // ) ]
+			depth--
+		case kind:
+			if depth == 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // light joins tokens with single spaces, uppercasing keywords. A -- comment
@@ -546,7 +586,7 @@ func (f *plFormatter) ifStmt(indent int) error {
 		if then < 0 {
 			return unsupported("plpgsql: IF without THEN")
 		}
-		cond, err := f.expr(f.i, then, indent+len(head), indent)
+		cond, err := f.exprBefore(pg.Token_THEN, f.i, then, indent+len(head), indent)
 		if err != nil {
 			return err
 		}
@@ -579,7 +619,7 @@ func (f *plFormatter) caseStmt(indent int) error {
 		if when < 0 {
 			return unsupported("plpgsql: CASE without WHEN")
 		}
-		e, err := f.expr(f.i, when, indent+5, indent)
+		e, err := f.exprBefore(pg.Token_WHEN, f.i, when, indent+5, indent)
 		if err != nil || len(e) != 1 {
 			return unsupported("plpgsql: CASE expression")
 		}
@@ -599,7 +639,7 @@ func (f *plFormatter) caseStmt(indent int) error {
 		}
 		list := f.light(f.i, then, indent+4)
 		if !f.hasComment(f.i, then) {
-			if s, err := f.p.exprListText(f.text(f.i, then)); err == nil {
+			if s, err := f.p.exprListText(f.text(f.i, then)); err == nil && !hasBareToken(s, pg.Token_THEN) {
 				list = []string{s}
 			}
 		}
@@ -907,11 +947,11 @@ func (p *printer) commentTextOf(src string, t Token) string {
 
 // parseSelect parses "SELECT <text>" and returns its targets.
 func parseSelectTargets(text string) ([]*pg.ResTarget, error) {
-	tree, err := pgquery.Parse("SELECT " + text)
-	if err != nil || len(tree.Stmts) != 1 {
+	stmts, err := pgparse.Parse("SELECT " + text)
+	if err != nil || len(stmts) != 1 {
 		return nil, unsupported("plpgsql expression")
 	}
-	s := tree.Stmts[0].Stmt.GetSelectStmt()
+	s := stmts[0].Stmt.GetSelectStmt()
 	if s == nil || len(s.FromClause) > 0 || s.WhereClause != nil || len(s.GroupClause) > 0 ||
 		s.Op != pg.SetOperation_SETOP_NONE || len(s.SortClause) > 0 || s.LimitCount != nil ||
 		len(s.DistinctClause) > 0 || s.IntoClause != nil || s.HavingClause != nil || len(s.WindowClause) > 0 {
@@ -964,21 +1004,15 @@ func (p *printer) typeText(text string) (string, error) {
 	return p.typeName(tc.TypeName)
 }
 
-// sqlText formats an embedded SQL statement with its river at base.
+// sqlText formats an embedded SQL statement with its river at base. The
+// statement must have no comments; callers check that on their own tokens.
 func (p *printer) sqlText(text string, base int) ([]string, error) {
-	tree, err := pgquery.Parse(text)
-	if err != nil || len(tree.Stmts) != 1 {
+	stmts, err := pgparse.Parse(text)
+	if err != nil || len(stmts) != 1 {
 		return nil, unsupported("plpgsql SQL")
 	}
-	toks, err := Tokenize(text)
-	if err != nil {
-		return nil, err
-	}
-	sub := &printer{stmt: Stmt{Node: tree.Stmts[0].Stmt, Src: text, Tokens: toks}, plNames: p.plNames}
-	if sub.hasComments(0, len(toks)) {
-		return nil, unsupported("comment in plpgsql SQL")
-	}
-	return sub.stmtLines(sub.stmt.Node, base)
+	sub := &printer{plNames: p.plNames}
+	return sub.stmtLines(stmts[0].Stmt, base)
 }
 
 // pctType prints name%TYPE and name%ROWTYPE, which are not SQL types.
